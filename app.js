@@ -1,0 +1,85 @@
+const STORE_KEY='repwell-v1';
+const $=selector=>document.querySelector(selector);
+const uid=()=>globalThis.crypto?.randomUUID?.()||`id-${Date.now()}-${Math.random().toString(36).slice(2,9)}`;
+const starterExercises=[
+  {id:uid(),name:'Goblet squat',sets:3,reps:10,weight:0,rest:75,notes:'Move with control.'},
+  {id:uid(),name:'Dumbbell row',sets:3,reps:10,weight:0,rest:60,notes:''},
+  {id:uid(),name:'Push-up',sets:3,reps:8,weight:0,rest:60,notes:''}
+];
+function initialState(){return{workouts:[{id:'routine-default',name:'Full body',exercises:starterExercises}],history:[],selectedWorkoutId:'routine-default'}}
+function loadState(){
+  try{
+    const saved=JSON.parse(localStorage.getItem(STORE_KEY));
+    if(Array.isArray(saved?.workouts))return{workouts:saved.workouts,history:Array.isArray(saved.history)?saved.history:[],selectedWorkoutId:saved.selectedWorkoutId||saved.workouts[0]?.id||null};
+    // Keep workouts created with the earlier single-routine version.
+    if(Array.isArray(saved?.exercises)){const workout={id:'routine-default',name:'Full body',exercises:saved.exercises};const history=(saved.history||[]).map(item=>({...item,workoutId:workout.id,workoutName:workout.name,label:`${workout.name} · ${item.label||''}`,exercises:item.exercises||item.results||[]}));return{workouts:[workout],history,selectedWorkoutId:workout.id}}
+  }catch{}
+  return initialState();
+}
+let state=loadState(),selectedPage='home',session=null,clockInterval=null,elapsed=0,restInterval=null,restRemaining=0,toastTimeout;
+function save(){localStorage.setItem(STORE_KEY,JSON.stringify(state))}
+function escapeHtml(value=''){return String(value).replace(/[&<>"']/g,char=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]))}
+function workoutById(id){return state.workouts.find(workout=>workout.id===id)}
+function selectedWorkout(){return workoutById(state.selectedWorkoutId)}
+function minReps(exercise){return Number(exercise.minReps)||Number(exercise.reps)||8}
+function maxReps(exercise){return Number(exercise.maxReps)||Number(exercise.reps)||12}
+function showPage(page){selectedPage=page;document.querySelectorAll('.view').forEach(view=>view.classList.toggle('active',view.id===`${page}-view`));document.querySelectorAll('.nav-item').forEach(item=>item.classList.toggle('active',item.dataset.pageLink===page));window.scrollTo({top:0,behavior:'smooth'})}
+function toast(message){const item=$('#toast');item.textContent=message;item.classList.add('show');clearTimeout(toastTimeout);toastTimeout=setTimeout(()=>item.classList.remove('show'),2100)}
+function durationLabel(seconds){return`${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`}
+function lastExercise(workoutId,exerciseId){for(const entry of state.history){if(entry.workoutId!==workoutId)continue;const match=(entry.exercises||[]).find(exercise=>exercise.id===exerciseId);if(match)return{entry,exercise:match}}return null}
+function repWeightSummary(values=[]){return values.map((value,index)=>`Set ${index+1}: ${value.weight} × ${value.reps}`).join(' · ')}
+function renderHome(){
+  $('#home-routine-count').textContent=state.workouts.length;
+  $('#home-session-count').textContent=state.history.length;
+}
+function renderWorkouts(){
+  const list=$('#routine-list');$('#routine-count').textContent=`YOUR ROUTINES · ${state.workouts.length}`;
+  list.innerHTML=state.workouts.length?state.workouts.map((workout,index)=>`<article class="routine-card ${workout.id===state.selectedWorkoutId?'selected':''}"><button class="routine-select" data-select-workout="${escapeHtml(workout.id)}"><span class="routine-number">${String(index+1).padStart(2,'0')}</span><span class="routine-card-copy"><strong>${escapeHtml(workout.name)}</strong><small>${workout.exercises.length} exercise${workout.exercises.length===1?'':'s'}</small></span><span class="routine-chevron">${workout.id===state.selectedWorkoutId?'✓':'→'}</span></button></article>`).join(''):'<div class="empty-plan">You haven’t made a routine yet. Start with one that fits the way you like to train.</div>';
+  list.querySelectorAll('[data-select-workout]').forEach(button=>button.onclick=()=>{state.selectedWorkoutId=button.dataset.selectWorkout;save();render();});
+  const workout=selectedWorkout(),detail=$('#routine-detail');detail.hidden=!workout;
+  if(!workout)return;
+  $('#selected-workout-name').textContent=workout.name;$('#selected-exercise-count').textContent=`${workout.exercises.length} exercise${workout.exercises.length===1?'':'s'}`;
+  $('#exercise-list').innerHTML=workout.exercises.length?workout.exercises.map((exercise,index)=>{
+    const previous=lastExercise(workout.id,exercise.id);
+    const lastLine=previous?`Last time · ${repWeightSummary(previous.exercise.values||[])}`:'Not logged yet · starting target';
+    return`<article class="exercise-row"><span class="number-badge">${String(index+1).padStart(2,'0')}</span><div class="exercise-info"><strong>${escapeHtml(exercise.name)}</strong><span>${exercise.sets} sets · ${minReps(exercise)}–${maxReps(exercise)} reps · ${exercise.weight||0} weight · ${exercise.rest}s rest</span><small class="exercise-last">${escapeHtml(lastLine)}</small></div><button class="row-edit" data-edit-exercise="${escapeHtml(exercise.id)}" aria-label="Edit ${escapeHtml(exercise.name)}">···</button></article>`
+  }).join(''):'<div class="empty-plan">Add an exercise to start shaping this workout. You can change your plan whenever you like.</div>';
+  $('#exercise-list').querySelectorAll('[data-edit-exercise]').forEach(button=>button.onclick=()=>openExerciseEditor(button.dataset.editExercise));
+  $('#start-workout').disabled=!workout.exercises.length;$('#start-workout').style.opacity=workout.exercises.length?1:.5;
+}
+function renderHistory(){
+  $('#history-list').innerHTML=state.history.length?state.history.map(entry=>`<details class="history-item"><summary><span class="history-title"><strong>${escapeHtml(entry.workoutName||'Workout')}</strong><small>${escapeHtml(entry.date||entry.label||'Saved session')}</small></span><span class="history-meta">${(entry.exercises||[]).length} EXERCISES · ${escapeHtml(entry.duration||'00:00')}</span></summary>${entry.exercises?.length?`<div class="history-results">${entry.exercises.map(exercise=>`<div class="history-exercise"><strong>${escapeHtml(exercise.name)}</strong><span>${escapeHtml(repWeightSummary(exercise.values||[]))}</span></div>`).join('')}</div>`:'<div class="history-results"><span>No exercise details were saved for this session.</span></div>'}</details>`).join(''):'<div class="empty-history">Your completed workouts will appear here with the reps and weight you logged.</div>';
+  const groups=new Map();
+  state.history.forEach(entry=>(entry.exercises||[]).forEach(exercise=>{const key=`${entry.workoutId||entry.workoutName}/${exercise.id||exercise.name}`;if(!groups.has(key))groups.set(key,{name:exercise.name,workoutName:entry.workoutName||'Workout',sessions:[]});groups.get(key).sessions.push({date:entry.date||entry.label||'Session',values:exercise.values||[]})}));
+  const progress=[...groups.values()];$('#progress-list').innerHTML=progress.length?`<div class="section-heading progress-heading"><div><span class="eyebrow">EXERCISE BY EXERCISE</span><h2>Progress log</h2></div></div>${progress.map(group=>`<article class="progress-card"><div><span class="eyebrow">${escapeHtml(group.workoutName)}</span><h3>${escapeHtml(group.name)}</h3></div>${group.sessions.map((record,index)=>`<div class="progress-entry"><span>${escapeHtml(record.date)}${index===0?' · LAST TIME':''}</span><strong>${escapeHtml(repWeightSummary(record.values))}</strong></div>`).join('')}</article>`).join('')}`:'';
+}
+function render(){renderHome();renderWorkouts();renderHistory()}
+function openWorkoutEditor(id=null){const form=$('#workout-form');form.reset();$('#workout-id').value=id||'';$('#workout-dialog-title').textContent=id?'Rename workout':'New workout';$('#workout-save-label').textContent=id?'Save name':'Create workout';$('#workout-name').value=id?workoutById(id)?.name||'':'';$('#workout-dialog').showModal();setTimeout(()=>$('#workout-name').focus(),80)}
+function openExerciseEditor(id=null){const workout=selectedWorkout();if(!workout){toast('Create a workout first');return}const form=$('#exercise-form');form.reset();$('#exercise-id').value='';$('#exercise-sets').value=3;$('#exercise-min-reps').value=8;$('#exercise-max-reps').value=12;$('#exercise-weight').value=0;$('#exercise-rest').value=60;$('#exercise-name').value='';$('#exercise-notes').value='';$('#dialog-title').textContent=id?'Edit exercise':'Add exercise';$('#delete-exercise').hidden=!id;if(id){const exercise=workout.exercises.find(item=>item.id===id);if(!exercise)return;$('#exercise-id').value=exercise.id;$('#exercise-name').value=exercise.name;$('#exercise-sets').value=exercise.sets;$('#exercise-min-reps').value=minReps(exercise);$('#exercise-max-reps').value=maxReps(exercise);$('#exercise-weight').value=exercise.weight;$('#exercise-rest').value=exercise.rest;$('#exercise-notes').value=exercise.notes||''}$('#exercise-dialog').showModal();setTimeout(()=>$('#exercise-name').focus(),80)}
+$('#workout-form').onsubmit=event=>{event.preventDefault();const id=$('#workout-id').value,name=$('#workout-name').value.trim();if(!name)return;if(id){const workout=workoutById(id);if(workout)workout.name=name}else{const workout={id:uid(),name,exercises:[]};state.workouts.push(workout);state.selectedWorkoutId=workout.id}save();render();$('#workout-dialog').close();showPage('workouts');toast(id?'Workout renamed':'Workout created')};
+$('#exercise-form').onsubmit=event=>{event.preventDefault();const workout=selectedWorkout();if(!workout)return;const id=$('#exercise-id').value,low=Number($('#exercise-min-reps').value),high=Number($('#exercise-max-reps').value);if(high<low){toast('Maximum reps must be at least the minimum');return}const exercise={id:id||uid(),name:$('#exercise-name').value.trim(),sets:Number($('#exercise-sets').value),minReps:low,maxReps:high,reps:high,weight:Number($('#exercise-weight').value)||0,rest:Number($('#exercise-rest').value)||0,notes:$('#exercise-notes').value.trim()};if(!exercise.name)return;if(id)workout.exercises=workout.exercises.map(item=>item.id===id?exercise:item);else workout.exercises.push(exercise);save();render();$('#exercise-dialog').close();toast(id?'Exercise updated':'Exercise added')};
+document.querySelectorAll('[data-close-dialog]').forEach(button=>button.onclick=()=>document.getElementById(button.dataset.closeDialog).close());
+document.querySelectorAll('[data-page-link]').forEach(button=>button.onclick=event=>{event.preventDefault();showPage(button.dataset.pageLink)});
+$('#add-workout').onclick=()=>openWorkoutEditor();$('#rename-workout').onclick=()=>selectedWorkout()&&openWorkoutEditor(selectedWorkout().id);
+$('#delete-workout').onclick=()=>{const workout=selectedWorkout();if(!workout)return;if(!confirm(`Delete the ${workout.name} workout and its exercises? Past sessions will stay in History.`))return;state.workouts=state.workouts.filter(item=>item.id!==workout.id);state.selectedWorkoutId=state.workouts[0]?.id||null;save();render();toast('Workout deleted')};
+$('#add-exercise').onclick=()=>openExerciseEditor();
+$('#delete-exercise').onclick=()=>{const workout=selectedWorkout(),id=$('#exercise-id').value;if(!workout)return;workout.exercises=workout.exercises.filter(item=>item.id!==id);save();render();$('#exercise-dialog').close();toast('Exercise removed')};
+$('#clear-history').onclick=()=>{if(!state.history.length)return;state.history=[];save();render();toast('History cleared')};
+function formatClock(seconds){return`${String(Math.floor(seconds/60)).padStart(2,'0')}:${String(seconds%60).padStart(2,'0')}`}
+function beginSession(){const workout=selectedWorkout();if(!workout?.exercises.length)return;session={workoutId:workout.id,workoutName:workout.name,items:workout.exercises.map(exercise=>{const previous=lastExercise(workout.id,exercise.id)?.exercise;const values=Array.from({length:exercise.sets},(_,index)=>{const prior=previous?.values?.[index]||previous?.values?.[previous.values.length-1];return{weight:prior?prior.weight:exercise.weight,reps:prior?prior.reps:exercise.reps}});return{...exercise,values}}),index:0,done:[]};elapsed=0;$('#session-workout-name').textContent=workout.name;$('#session-clock').textContent='00:00';clockInterval=setInterval(()=>$('#session-clock').textContent=formatClock(++elapsed),1000);showPage('session');renderCurrent()}
+function renderCurrent(){const item=session.items[session.index];if(!item){finishSession();return}$('#session-index').textContent=`EXERCISE ${String(session.index+1).padStart(2,'0')}`;$('#current-name').textContent=item.name;$('#current-notes').textContent=item.notes||'Log your sets as you go.';$('#progress-copy').textContent=`Exercise ${session.index+1} of ${session.items.length}`;$('#progress-fill').style.width=`${session.index/session.items.length*100}%`;
+  const previous=lastExercise(session.workoutId,item.id);const lastNote=$('#last-time-note');lastNote.hidden=!previous;lastNote.textContent=previous?`LAST TIME IN ${session.workoutName.toUpperCase()} · ${repWeightSummary(previous.exercise.values||[])}`:'';
+  $('#set-fields').innerHTML=item.values.map((value,index)=>`<div class="set-row"><span>SET ${index+1}</span><label>Weight<input aria-label="Set ${index+1} weight" type="number" min="0" step="0.5" value="${value.weight}" data-set="${index}" data-kind="weight"></label><label>Reps<input aria-label="Set ${index+1} reps" type="number" min="0" step="1" value="${value.reps}" data-set="${index}" data-kind="reps"></label></div>`).join('');$('#set-fields').querySelectorAll('input').forEach(input=>input.onchange=()=>{item.values[Number(input.dataset.set)][input.dataset.kind]=Number(input.value)||0});$('#timer-panel').hidden=true;stopRest();$('#rest-label').textContent=`Rest timer · ${item.rest}s`;$('#complete-exercise span:first-child').textContent=session.index===session.items.length-1?'Finish workout':'Complete exercise'}
+function saveCurrentValues(){const item=session.items[session.index];$('#set-fields').querySelectorAll('input').forEach(input=>item.values[Number(input.dataset.set)][input.dataset.kind]=Number(input.value)||0)}
+function nextExercise(){const item=session.items[session.index];session.done.push({id:item.id,name:item.name,values:item.values.map(value=>({...value}))});session.index++;if(session.index<session.items.length)renderCurrent();else finishSession()}
+function finishSession(){clearInterval(clockInterval);stopRest();const workoutId=session.workoutId,workoutName=session.workoutName;state.history.unshift({id:uid(),workoutId,workoutName,date:new Intl.DateTimeFormat(undefined,{month:'short',day:'numeric',year:'numeric'}).format(new Date()),timestamp:Date.now(),duration:formatClock(elapsed),exercises:session.done});state.history=state.history.slice(0,100);save();session=null;render();showPage('history');toast('Workout saved. Nice work!')}
+$('#start-workout').onclick=beginSession;$('#complete-exercise').onclick=()=>{saveCurrentValues();nextExercise()};$('#skip-exercise').onclick=()=>{session.index++;if(session.index>=session.items.length)finishSession();else renderCurrent()};$('#end-session').onclick=()=>{clearInterval(clockInterval);stopRest();session=null;showPage('workouts');toast('Workout ended')};
+$('#rest-toggle').onclick=()=>$('#timer-panel').hidden=!$('#timer-panel').hidden;
+function updateTimer(){const minutes=Math.floor(restRemaining/60),seconds=restRemaining%60;$('#timer-display').textContent=`${String(minutes).padStart(2,'0')}:${String(seconds).padStart(2,'0')}`;if(restRemaining===0){stopRest();toast('Rest complete — ready when you are.')}}
+function stopRest(){clearInterval(restInterval);restInterval=null;if($('#timer-toggle'))$('#timer-toggle').textContent='Start'}
+$('#timer-toggle').onclick=()=>{if(restInterval){stopRest();return}if(restRemaining<=0)restRemaining=session?.items[session.index]?.rest||60;restInterval=setInterval(()=>{restRemaining=Math.max(0,restRemaining-1);updateTimer()},1000);$('#timer-toggle').textContent='Pause'};$('#timer-minus').onclick=()=>{restRemaining=Math.max(0,restRemaining-10);updateTimer()};$('#timer-plus').onclick=()=>{restRemaining+=10;updateTimer()};
+$('#today-label').textContent=new Intl.DateTimeFormat(undefined,{weekday:'long',month:'long',day:'numeric'}).format(new Date()).toUpperCase();
+render();if(!state.selectedWorkoutId&&state.workouts[0])state.selectedWorkoutId=state.workouts[0].id;
+if('serviceWorker'in navigator&&location.protocol!=='file:')window.addEventListener('load',()=>navigator.serviceWorker.register('./sw.js').catch(()=>{}));
+let installPrompt;window.addEventListener('beforeinstallprompt',event=>{event.preventDefault();installPrompt=event;$('#install-button').hidden=false});$('#install-button').onclick=async()=>{if(!installPrompt)return;installPrompt.prompt();await installPrompt.userChoice;installPrompt=null;$('#install-button').hidden=true};window.addEventListener('appinstalled',()=>toast('Repwell installed'));
+
